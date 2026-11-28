@@ -43,6 +43,11 @@ message Endpoint {
     string host = 10;
     // stream endpoints are used to support bidirectional request/response like websocket or grpc stream.
     bool stream = 11;
+    // idle_timeout only takes effect on stream endpoints. When set, the stream is
+    // kept alive as long as a valid request or response message is observed within
+    // the interval; a stream with no valid traffic for idle_timeout is closed on
+    // both ends. When unset, stream endpoints keep using the absolute timeout.
+    google.protobuf.Duration idle_timeout = 12;
 }
 
 message Middleware {

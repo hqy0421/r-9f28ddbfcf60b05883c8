@@ -2,7 +2,10 @@ package config
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"testing"
+	"time"
 
 	configv1 "github.com/go-kratos/gateway/api/gateway/config/v1"
 	corsv1 "github.com/go-kratos/gateway/api/gateway/middleware/cors/v1"
@@ -104,5 +107,48 @@ func TestFileLoader(t *testing.T) {
 
 	if !proto.Equal(cfg, equalTo()) {
 		t.Errorf("inconsistent gateway config")
+	}
+}
+
+func TestFileLoaderStreamIdleTimeout(t *testing.T) {
+	const yamlConfig = `
+name: stream-idle
+endpoints:
+  - path: /ws
+    method: GET
+    protocol: HTTP
+    stream: true
+    timeout: 1s
+    idleTimeout: 30s
+    backends:
+      - target: '127.0.0.1:8000'
+  - path: /plain
+    method: GET
+    protocol: HTTP
+    stream: true
+    timeout: 1s
+    backends:
+      - target: '127.0.0.1:8001'
+`
+	confPath := filepath.Join(t.TempDir(), "config.yaml")
+	if err := os.WriteFile(confPath, []byte(yamlConfig), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := (&FileLoader{confPath: confPath}).Load(context.TODO())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.Endpoints) != 2 {
+		t.Fatalf("expected 2 endpoints, got %d", len(cfg.Endpoints))
+	}
+	idle := cfg.Endpoints[0].GetIdleTimeout()
+	if idle == nil || idle.AsDuration() != 30*time.Second {
+		t.Fatalf("expected 30s idle timeout, got %v", idle)
+	}
+	if !cfg.Endpoints[0].GetStream() {
+		t.Fatal("expected first endpoint to be a stream endpoint")
+	}
+	if cfg.Endpoints[1].GetIdleTimeout() != nil {
+		t.Fatalf("endpoint without idleTimeout must stay unset, got %v", cfg.Endpoints[1].GetIdleTimeout())
 	}
 }

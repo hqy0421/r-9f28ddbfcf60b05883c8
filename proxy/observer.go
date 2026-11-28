@@ -43,6 +43,12 @@ var (
 		Name:      "requests_retry_state",
 		Help:      "Total request retries",
 	}, []string{"protocol", "method", "path", "service", "basePath", "success"})
+	MetricStreamCloses = prometheus.NewCounterVec(prometheus.CounterOpts{
+		Namespace: "go",
+		Subsystem: "gateway",
+		Name:      "stream_closes_total",
+		Help:      "The total number of closed streams, by close reason",
+	}, []string{"protocol", "method", "path", "service", "basePath", "reason"})
 	// ensure the metric is registered only once
 	metricOnce sync.Once
 )
@@ -61,6 +67,21 @@ type Observer interface {
 	HandleLatency(req *http.Request, latency time.Duration)
 }
 
+// StreamCloser is an optional Observer capability. An Observer that also
+// implements it is notified when a proxied stream ends, with the reason
+// distinguishing an idle timeout from an active client close or normal
+// completion.
+type StreamCloser interface {
+	HandleStreamClose(req *http.Request, reason string)
+}
+
+// handleStreamClose notifies the observer only when it supports StreamCloser.
+func handleStreamClose(observer Observer, req *http.Request, reason string) {
+	if closer, ok := observer.(StreamCloser); ok {
+		closer.HandleStreamClose(req, reason)
+	}
+}
+
 // NewObservable creates a new Observable instance and registers the metrics.
 func NewObservable() Observable {
 	metricOnce.Do(func() {
@@ -69,6 +90,7 @@ func NewObservable() Observable {
 		prometheus.MustRegister(MetricRetryState)
 		prometheus.MustRegister(MetricSentBytes)
 		prometheus.MustRegister(MetricReceivedBytes)
+		prometheus.MustRegister(MetricStreamCloses)
 	})
 	return &observable{}
 }
@@ -101,4 +123,8 @@ func (o *observer) HandleSentBytes(req *http.Request, bytes int64) {
 
 func (o *observer) HandleReceivedBytes(req *http.Request, bytes int64) {
 	MetricReceivedBytes.WithLabelValues(o.labels.Protocol(), req.Method, o.labels.Path(), o.labels.Service(), o.labels.BasePath()).Add(float64(bytes))
+}
+
+func (o *observer) HandleStreamClose(req *http.Request, reason string) {
+	MetricStreamCloses.WithLabelValues(o.labels.Protocol(), req.Method, o.labels.Path(), o.labels.Service(), o.labels.BasePath(), reason).Inc()
 }

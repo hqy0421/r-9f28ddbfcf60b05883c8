@@ -155,8 +155,19 @@ func (p *Proxy) buildEndpoint(buildCtx *client.BuildContext, e *config.Endpoint,
 
 		reqOpts := middleware.NewRequestOptions(e)
 		ctx := middleware.NewRequestContext(req.Context(), reqOpts)
-		ctx, cancel := context.WithTimeout(ctx, retryStrategy.timeout)
-		defer cancel()
+		idleTimeout, idleEnabled := calcStreamIdleTimeout(e)
+		if e.Stream && idleEnabled {
+			// An idle-managed stream is bounded by recent activity instead of the
+			// absolute request timeout, so it gets a cancelable context without a
+			// deadline; the idle watchdog is responsible for tearing it down.
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithCancel(ctx)
+			defer cancel()
+		} else {
+			var cancel context.CancelFunc
+			ctx, cancel = context.WithTimeout(ctx, retryStrategy.timeout)
+			defer cancel()
+		}
 		defer func() {
 			observer.HandleLatency(req, time.Since(startTime))
 		}()
@@ -168,11 +179,78 @@ func (p *Proxy) buildEndpoint(buildCtx *client.BuildContext, e *config.Endpoint,
 			middleware.InitMetaStreamContext(reqOpts, streamCtx)
 			wrapStreamRequestBody(req, streamCtx)
 			defer req.Body.Close()
+
+			// The finisher collapses every teardown path (idle timeout, client
+			// disconnect, normal completion) into one first-wins close.
+			var watchdog *streamIdleWatchdog
+			finisher := newStreamFinisher(func(reason string) {
+				if watchdog != nil {
+					watchdog.stop()
+				}
+				handleStreamClose(observer, req, reason)
+				log.Context(ctx).Infow(
+					"msg", "stream closed",
+					"source", "stream",
+					"method", req.Method,
+					"path", req.URL.Path,
+					"reason", reason,
+				)
+				// Close both ends and release the connection regardless of why the
+				// stream ended. The wrapped bodies are idempotent, so this is safe
+				// when the reverse proxy has already closed them on a clean finish.
+				if streamCtx.Response != nil && streamCtx.Response.Body != nil {
+					streamCtx.Response.Body.Close()
+				}
+				if req.Body != nil {
+					req.Body.Close()
+				}
+			})
+			if idleEnabled {
+				watchdog = newStreamIdleWatchdog(idleTimeout, func() {
+					finisher.finish(StreamReasonIdleTimeout)
+				})
+				// A valid message in either direction proves progress and resets
+				// the no-progress timer, so an actively exchanging stream can run
+				// beyond the ordinary request duration.
+				streamCtx.OnChunk = append(streamCtx.OnChunk,
+					func(_ *http.Request, _ *http.Response, chunk *middleware.MetaStreamChunk) {
+						if chunk != nil && chunk.Err == nil && len(chunk.Data) > 0 {
+							watchdog.refresh()
+						}
+					})
+			}
+
+			// Detect an active client close. req.Context() is the inbound server
+			// request context and is canceled only when the client goes away; our
+			// derived ctx is also canceled on our own teardown (the absolute
+			// request deadline, when idle management is not enabled), so watching
+			// both tells a client disconnect from an internal timeout apart.
+			stopClientWatch := make(chan struct{})
+			go func() {
+				select {
+				case <-stopClientWatch:
+					return
+				case <-req.Context().Done():
+					finisher.finish(StreamReasonClientClosed)
+				case <-ctx.Done():
+					// Our own context ended (absolute request deadline for streams
+					// without an idle timeout); the client did not disconnect.
+					finisher.finish(StreamReasonCompleted)
+				}
+			}()
+			defer close(stopClientWatch)
+			defer finisher.finish(StreamReasonCompleted)
+
 			reverseProxy := &httputil.ReverseProxy{
 				Rewrite: func(proxyRequest *httputil.ProxyRequest) {},
 				ErrorHandler: func(w http.ResponseWriter, req *http.Request, err error) {
 					reqOpts.DoneFunc(ctx, selector.DoneInfo{Err: err})
 					markFailed(w, req, 0, err)
+					if finisher.isReason(StreamReasonIdleTimeout) {
+						// The stream was already torn down by the idle watchdog;
+						// do not attempt to write another error response.
+						return
+					}
 					writeError(w, req, e, err, observer)
 				},
 				ModifyResponse: func(resp *http.Response) error {
